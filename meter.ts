@@ -10,7 +10,9 @@ enum WindMeasureMode {
     Current,
     Voltage,
     Power,
-    AveragePower
+    AveragePower,
+    MaxPower,
+    TotalEnergy
 }
 
 //% color=#276F68 icon="\uf0e7" block="風車電力計"
@@ -74,19 +76,36 @@ namespace windMeter {
     }
 
     // 数値を4桁7セグ（小数第1位付き: XXX.X）で表示する共通処理
-    function displayTenths(tenthsValue: number) {
-        let val = Math.min(9999, Math.max(0, Math.round(tenthsValue)))
-        let d0 = Math.idiv(val, 1000) % 10
-        let d1 = Math.idiv(val, 100) % 10
-        let d2 = Math.idiv(val, 10) % 10
-        let d3 = val % 10
+    // 999.9を超える場合は自動的に整数表示（1000〜9999）へ切り替える
+    function displaySmartNumber(value: number) {
+        let safeVal = Math.max(0, value)
+        if (safeVal < 1000) {
+            let tenths = Math.round(safeVal * 10)
+            let d0 = Math.idiv(tenths, 1000) % 10
+            let d1 = Math.idiv(tenths, 100) % 10
+            let d2 = Math.idiv(tenths, 10) % 10
+            let d3 = tenths % 10
 
-        display([
-            d0 ? digits[d0] : 0,
-            (d0 || d1) ? digits[d1] : 0,
-            digits[d2] | 128, // 小数点
-            digits[d3]
-        ])
+            display([
+                d0 ? digits[d0] : 0,
+                (d0 || d1) ? digits[d1] : 0,
+                digits[d2] | 128, // 小数点
+                digits[d3]
+            ])
+        } else {
+            let intVal = Math.min(9999, Math.round(safeVal))
+            let d0 = Math.idiv(intVal, 1000) % 10
+            let d1 = Math.idiv(intVal, 100) % 10
+            let d2 = Math.idiv(intVal, 10) % 10
+            let d3 = intVal % 10
+
+            display([
+                d0 ? digits[d0] : 0,
+                (d0 || d1) ? digits[d1] : 0,
+                (d0 || d1 || d2) ? digits[d2] : 0,
+                digits[d3]
+            ])
+        }
     }
 
     // --- 1. 電流（mA）表示（例: 12.5 mA） ---
@@ -97,7 +116,7 @@ namespace windMeter {
 
         let voltageMv = rawToVoltageMv(raw)
         let currentMa = voltageMv / 100
-        displayTenths(currentMa * 10)
+        displaySmartNumber(currentMa)
     }
 
     // --- 2. 電圧（V）表示（例: 1.25 V） ---
@@ -128,7 +147,7 @@ namespace windMeter {
 
         let voltageMv = rawToVoltageMv(raw)
         let powerMw = (voltageMv * voltageMv) / 100000
-        displayTenths(powerMw * 10)
+        displaySmartNumber(powerMw)
     }
 
     // バックグラウンド定期更新ループ
@@ -219,13 +238,106 @@ namespace windMeter {
                 sumPowerMw += powerMw
                 sampleCount++
 
-                basic.pause(100) // 約0.1秒ごとにサンプリング
+                basic.pause(100)
             }
 
             if (currentMode != WindMeasureMode.AveragePower) return
 
             let avgPowerMw = sampleCount > 0 ? (sumPowerMw / sampleCount) : 0
-            displayTenths(avgPowerMw * 10)
+            displaySmartNumber(avgPowerMw)
+        })
+    }
+
+    /** 100Ωの負荷における指定秒数間の最大電力（mW）を計測して表示する。 */
+    //% blockId=wind_meter_max_power
+    //% block="100Ωの最大電力(mW)を %seconds 秒間計測して表示する %direction"
+    //% seconds.defl=10
+    //% seconds.min=1 seconds.max=300
+    //% weight=60
+    export function measureMaxPower(seconds: number, direction: WindDigitOrder) {
+        order = direction
+        initDisplay()
+        currentMode = WindMeasureMode.MaxPower
+        display([64, 64, 64, 64]) // 計測中は「----」を表示
+
+        control.inBackground(function () {
+            let maxPowerMw = 0
+            let startTime = input.runningTime()
+            let durationMs = Math.max(1, seconds) * 1000
+
+            while (input.runningTime() - startTime < durationMs) {
+                if (currentMode != WindMeasureMode.MaxPower) return
+
+                let raw = readAdcRaw()
+                if (raw == -999) {
+                    display([0, 121, 80, 80]) // Err
+                    return
+                }
+                if (raw >= 32760) {
+                    display([0, 0, 118, 6]) // HI
+                    return
+                }
+
+                let voltageMv = rawToVoltageMv(raw)
+                let powerMw = (voltageMv * voltageMv) / 100000
+                if (powerMw > maxPowerMw) {
+                    maxPowerMw = powerMw
+                }
+
+                basic.pause(100)
+            }
+
+            if (currentMode != WindMeasureMode.MaxPower) return
+
+            displaySmartNumber(maxPowerMw)
+        })
+    }
+
+    /** 100Ωの負荷における指定秒数間の積算電力（電力量: mJ = mW・s）を計測して表示する。 */
+    //% blockId=wind_meter_total_energy
+    //% block="100Ωの積算電力(mJ)を %seconds 秒間計測して表示する %direction"
+    //% seconds.defl=10
+    //% seconds.min=1 seconds.max=300
+    //% weight=50
+    export function measureTotalEnergy(seconds: number, direction: WindDigitOrder) {
+        order = direction
+        initDisplay()
+        currentMode = WindMeasureMode.TotalEnergy
+        display([64, 64, 64, 64]) // 計測中は「----」を表示
+
+        control.inBackground(function () {
+            let totalEnergyMj = 0
+            let startTime = input.runningTime()
+            let lastSampleTime = startTime
+            let durationMs = Math.max(1, seconds) * 1000
+
+            while (input.runningTime() - startTime < durationMs) {
+                if (currentMode != WindMeasureMode.TotalEnergy) return
+
+                let raw = readAdcRaw()
+                if (raw == -999) {
+                    display([0, 121, 80, 80]) // Err
+                    return
+                }
+                if (raw >= 32760) {
+                    display([0, 0, 118, 6]) // HI
+                    return
+                }
+
+                let now = input.runningTime()
+                let dtSeconds = (now - lastSampleTime) / 1000
+                lastSampleTime = now
+
+                let voltageMv = rawToVoltageMv(raw)
+                let powerMw = (voltageMv * voltageMv) / 100000
+                totalEnergyMj += powerMw * dtSeconds
+
+                basic.pause(100)
+            }
+
+            if (currentMode != WindMeasureMode.TotalEnergy) return
+
+            displaySmartNumber(totalEnergyMj)
         })
     }
 }
