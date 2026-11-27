@@ -5,14 +5,39 @@ enum WindDigitOrder {
     DS4Left
 }
 
+enum WindMeasureMode {
+    None,
+    Current,
+    Voltage,
+    Power,
+    AveragePower
+}
+
 //% color=#276F68 icon="\uf0e7" block="風車電力計"
 namespace windMeter {
     const address = 0x48
-    const config = 0xC583 // AIN0/GND, ±2.048 V, single shot, 128 SPS
+    // AIN0/GND, ±2.048V (1LSB = 0.0625mV), single-shot, 128 SPS
+    const config = 0xC583
+    // 0〜9の7セグメント点灯パターン
     const digits = [63, 6, 91, 79, 102, 109, 125, 7, 127, 111]
-    let order = WindDigitOrder.DS1Left
-    let running = false
 
+    let order = WindDigitOrder.DS1Left
+    let currentMode = WindMeasureMode.None
+    let loopStarted = false
+    let initialized = false
+
+    // 7セグメントLEDドライバの初期化
+    function initDisplay() {
+        if (initialized) return
+        initialized = true
+        pins.digitalWritePin(DigitalPin.P8, 1)
+        pins.digitalWritePin(DigitalPin.P13, 0)
+        pins.digitalWritePin(DigitalPin.P16, 0)
+        display([0, 0, 0, 0])
+        pins.digitalWritePin(DigitalPin.P8, 0)
+    }
+
+    // 4桁7セグメントディスプレイへの送信
     function display(glyphs: number[]) {
         for (let stage = 3; stage >= 0; stage--) {
             let index = order == WindDigitOrder.DS1Left ? stage : 3 - stage
@@ -27,140 +52,180 @@ namespace windMeter {
         pins.digitalWritePin(DigitalPin.P16, 0)
     }
 
-    // common I2C read function
+    // ADS1115から生のADC値を読み取る
     function readAdcRaw(): number {
         let request = pins.createBuffer(3)
         request[0] = 1
         request[1] = config >> 8
         request[2] = config & 255
         pins.i2cWriteBuffer(address, request)
-        basic.pause(12)
+        basic.pause(15)
         pins.i2cWriteNumber(address, 1, NumberFormat.UInt8BE, true)
         if (pins.i2cReadNumber(address, NumberFormat.UInt16BE) != config) {
-            return -999 // Err
+            return -999 // 通信エラー
         }
         pins.i2cWriteNumber(address, 0, NumberFormat.UInt8BE, true)
         return pins.i2cReadNumber(address, NumberFormat.Int16BE)
     }
 
-    // --- 1. 電流（mA）測定ロジック（小数第1位まで表示: 例 12.5 mA） ---
-    function updateCurrent() {
-        let raw = readAdcRaw()
-        if (raw == -999) { display([0, 121, 80, 80]); return; } // Err
-        if (raw == 32767) { display([0, 0, 118, 6]); return; }  // HI
-
-        let tenths = Math.round(Math.max(0, raw) * 0.01875)
-        let tens = Math.idiv(tenths, 100)
-        display([
-            0,
-            tens ? digits[tens] : 0,
-            digits[Math.idiv(tenths, 10) % 10] | 128, // 小数点
-            digits[tenths % 10]
-        ])
+    // 生のADC値から電圧(mV)を計算（±2.048Vレンジ = 0.0625mV/bit）
+    function rawToVoltageMv(raw: number): number {
+        return Math.max(0, raw) * 0.0625
     }
 
-    // --- 2. 電圧（V）測定ロジック（小数第2位まで表示: 例 1.25 V） ---
-    function updateVoltage() {
-        let raw = readAdcRaw()
-        if (raw == -999) { display([0, 121, 80, 80]); return; } // Err
-        if (raw == 32767) { display([0, 0, 118, 6]); return; }  // HI
-
-        // 電圧(mV)を算出し、X.XX V表示用に調整
-        let voltageMv = Math.max(0, raw) * 0.1875
-        let vVal = Math.round(voltageMv / 10) // 例: 1250mV -> 125
-        let d1 = Math.idiv(vVal, 100) % 10
-        let d2 = Math.idiv(vVal, 10) % 10
-        let d3 = vVal % 10
-
-        display([
-            0,
-            digits[d1] | 128, // 1の位に小数点をつけて「X.」にする
-            digits[d2],
-            digits[d3]
-        ])
-    }
-
-    // --- 3. 電力（mW）測定ロジック（整数で表示: 例 125 mW） ---
-    function updatePower() {
-        let raw = readAdcRaw()
-        if (raw == -999) { display([0, 121, 80, 80]); return; } // Err
-        if (raw == 32767) { display([0, 0, 118, 6]); return; }  // HI
-
-        let voltageMv = Math.max(0, raw) * 0.1875
-        // P = V^2 / R (R=100Ω), mW単位に変換
-        let powerMw = Math.round((voltageMv * voltageMv) / 100000)
-        let displayVal = Math.min(9999, powerMw)
-
-        let d0 = Math.idiv(displayVal, 1000) % 10
-        let d1 = Math.idiv(displayVal, 100) % 10
-        let d2 = Math.idiv(displayVal, 10) % 10
-        let d3 = displayVal % 10
+    // 数値を4桁7セグ（小数第1位付き: XXX.X）で表示する共通処理
+    function displayTenths(tenthsValue: number) {
+        let val = Math.min(9999, Math.max(0, Math.round(tenthsValue)))
+        let d0 = Math.idiv(val, 1000) % 10
+        let d1 = Math.idiv(val, 100) % 10
+        let d2 = Math.idiv(val, 10) % 10
+        let d3 = val % 10
 
         display([
             d0 ? digits[d0] : 0,
-            d1 ? digits[d1] : 0,
+            (d0 || d1) ? digits[d1] : 0,
+            digits[d2] | 128, // 小数点
+            digits[d3]
+        ])
+    }
+
+    // --- 1. 電流（mA）表示（例: 12.5 mA） ---
+    function showCurrentOnce() {
+        let raw = readAdcRaw()
+        if (raw == -999) { display([0, 121, 80, 80]); return } // Err
+        if (raw >= 32760) { display([0, 0, 118, 6]); return }  // HI
+
+        let voltageMv = rawToVoltageMv(raw)
+        let currentMa = voltageMv / 100
+        displayTenths(currentMa * 10)
+    }
+
+    // --- 2. 電圧（V）表示（例: 1.25 V） ---
+    function showVoltageOnce() {
+        let raw = readAdcRaw()
+        if (raw == -999) { display([0, 121, 80, 80]); return } // Err
+        if (raw >= 32760) { display([0, 0, 118, 6]); return }  // HI
+
+        let voltageMv = rawToVoltageMv(raw)
+        let vHundredths = Math.min(999, Math.round(voltageMv / 10))
+        let d1 = Math.idiv(vHundredths, 100) % 10
+        let d2 = Math.idiv(vHundredths, 10) % 10
+        let d3 = vHundredths % 10
+
+        display([
+            0,
+            digits[d1] | 128, // 1の位に小数点
             digits[d2],
             digits[d3]
         ])
     }
 
-    /** 100Ωの負荷電流を起動直後から2秒ごとに表示する。 */
-    //% blockId=wind_meter_start_current block="100Ωの電流を2秒ごとに表示する %direction"
+    // --- 3. 瞬時電力（mW）表示（例: 15.6 mW） ---
+    function showPowerOnce() {
+        let raw = readAdcRaw()
+        if (raw == -999) { display([0, 121, 80, 80]); return } // Err
+        if (raw >= 32760) { display([0, 0, 118, 6]); return }  // HI
+
+        let voltageMv = rawToVoltageMv(raw)
+        let powerMw = (voltageMv * voltageMv) / 100000
+        displayTenths(powerMw * 10)
+    }
+
+    // バックグラウンド定期更新ループ
+    function ensureBackgroundLoop() {
+        if (loopStarted) return
+        loopStarted = true
+        control.inBackground(function () {
+            while (true) {
+                let startTime = input.runningTime()
+                if (currentMode == WindMeasureMode.Current) {
+                    showCurrentOnce()
+                } else if (currentMode == WindMeasureMode.Voltage) {
+                    showVoltageOnce()
+                } else if (currentMode == WindMeasureMode.Power) {
+                    showPowerOnce()
+                }
+                basic.pause(Math.max(50, 1000 - (input.runningTime() - startTime)))
+            }
+        })
+    }
+
+    /** 100Ωの負荷電流（mA）を1秒ごとに表示する。 */
+    //% blockId=wind_meter_start_current block="100Ωの電流(mA)を表示する %direction"
+    //% weight=100
     export function start(direction: WindDigitOrder) {
         order = direction
-        if (running) return
-        running = true
-        pins.digitalWritePin(DigitalPin.P8, 1)
-        pins.digitalWritePin(DigitalPin.P13, 0)
-        pins.digitalWritePin(DigitalPin.P16, 0)
-        display([0, 0, 0, 0])
-        pins.digitalWritePin(DigitalPin.P8, 0)
-        control.inBackground(function () {
-            while (true) {
-                let startTime = input.runningTime()
-                updateCurrent()
-                basic.pause(Math.max(1, 2000 - (input.runningTime() - startTime)))
-            }
-        })
+        initDisplay()
+        currentMode = WindMeasureMode.Current
+        showCurrentOnce()
+        ensureBackgroundLoop()
     }
 
-    /** 100Ωの負荷電圧を起動直後から2秒ごとに表示する。 */
-    //% blockId=wind_meter_start_voltage block="100Ωの電圧を2秒ごとに表示する %direction"
+    /** 100Ωの負荷電圧（V）を1秒ごとに表示する。 */
+    //% blockId=wind_meter_start_voltage block="100Ωの電圧(V)を表示する %direction"
+    //% weight=90
     export function startVoltage(direction: WindDigitOrder) {
         order = direction
-        if (running) return
-        running = true
-        pins.digitalWritePin(DigitalPin.P8, 1)
-        pins.digitalWritePin(DigitalPin.P13, 0)
-        pins.digitalWritePin(DigitalPin.P16, 0)
-        display([0, 0, 0, 0])
-        pins.digitalWritePin(DigitalPin.P8, 0)
-        control.inBackground(function () {
-            while (true) {
-                let startTime = input.runningTime()
-                updateVoltage()
-                basic.pause(Math.max(1, 2000 - (input.runningTime() - startTime)))
-            }
-        })
+        initDisplay()
+        currentMode = WindMeasureMode.Voltage
+        showVoltageOnce()
+        ensureBackgroundLoop()
     }
 
-    /** 100Ωの負荷電力を起動直後から2秒ごとに表示する。 */
-    //% blockId=wind_meter_start_power block="100Ωの電力を2秒ごとに表示する %direction"
+    /** 100Ωの負荷電力（mW）を1秒ごとに表示する。 */
+    //% blockId=wind_meter_start_power block="100Ωの電力(mW)を表示する %direction"
+    //% weight=80
     export function startPower(direction: WindDigitOrder) {
         order = direction
-        if (running) return
-        running = true
-        pins.digitalWritePin(DigitalPin.P8, 1)
-        pins.digitalWritePin(DigitalPin.P13, 0)
-        pins.digitalWritePin(DigitalPin.P16, 0)
-        display([0, 0, 0, 0])
-        pins.digitalWritePin(DigitalPin.P8, 0)
+        initDisplay()
+        currentMode = WindMeasureMode.Power
+        showPowerOnce()
+        ensureBackgroundLoop()
+    }
+
+    /** 100Ωの負荷における指定秒数間の平均電力（mW）を計測して表示する。 */
+    //% blockId=wind_meter_average_power
+    //% block="100Ωの平均電力(mW)を %seconds 秒間計測して表示する %direction"
+    //% seconds.defl=10
+    //% seconds.min=1 seconds.max=300
+    //% weight=70
+    export function measureAveragePower(seconds: number, direction: WindDigitOrder) {
+        order = direction
+        initDisplay()
+        currentMode = WindMeasureMode.AveragePower
+        display([64, 64, 64, 64]) // 計測中は「----」を表示
+
         control.inBackground(function () {
-            while (true) {
-                let startTime = input.runningTime()
-                updatePower()
-                basic.pause(Math.max(1, 2000 - (input.runningTime() - startTime)))
+            let sumPowerMw = 0
+            let sampleCount = 0
+            let startTime = input.runningTime()
+            let durationMs = Math.max(1, seconds) * 1000
+
+            while (input.runningTime() - startTime < durationMs) {
+                if (currentMode != WindMeasureMode.AveragePower) return
+
+                let raw = readAdcRaw()
+                if (raw == -999) {
+                    display([0, 121, 80, 80]) // Err
+                    return
+                }
+                if (raw >= 32760) {
+                    display([0, 0, 118, 6]) // HI
+                    return
+                }
+
+                let voltageMv = rawToVoltageMv(raw)
+                let powerMw = (voltageMv * voltageMv) / 100000
+                sumPowerMw += powerMw
+                sampleCount++
+
+                basic.pause(100) // 約0.1秒ごとにサンプリング
             }
+
+            if (currentMode != WindMeasureMode.AveragePower) return
+
+            let avgPowerMw = sampleCount > 0 ? (sumPowerMw / sampleCount) : 0
+            displayTenths(avgPowerMw * 10)
         })
     }
 }
